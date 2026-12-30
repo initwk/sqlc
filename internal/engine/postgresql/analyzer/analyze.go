@@ -27,6 +27,7 @@ type Analyzer struct {
 	db       config.Database
 	client   dbmanager.Client
 	pool     *pgxpool.Pool
+	poolMu   sync.Mutex
 	replacer *shfmt.Replacer
 	formats  sync.Map
 	columns  sync.Map
@@ -181,6 +182,47 @@ func parseType(dt string) (string, bool, int) {
 	}
 }
 
+// getPool returns the analyzer's connection pool, creating it on first use.
+// Statements are analyzed concurrently, so initialization is guarded to make
+// sure only one pool (and, for managed databases, one database) is created.
+func (a *Analyzer) getPool(ctx context.Context, migrations []string) (*pgxpool.Pool, error) {
+	a.poolMu.Lock()
+	defer a.poolMu.Unlock()
+
+	if a.pool != nil {
+		return a.pool, nil
+	}
+
+	var uri string
+	if a.db.Managed {
+		if a.client == nil {
+			return nil, fmt.Errorf("client is nil")
+		}
+		edb, err := a.client.CreateDatabase(ctx, &dbmanager.CreateDatabaseRequest{
+			Engine:     "postgresql",
+			Migrations: migrations,
+		})
+		if err != nil {
+			return nil, err
+		}
+		uri = edb.Uri
+	} else if debugDatabases.Value() == "managed" {
+		return nil, fmt.Errorf("database: connections disabled via SQLCDEBUG=databases=managed")
+	} else {
+		uri = a.replacer.Replace(a.db.URI)
+	}
+	conf, err := pgxpool.ParseConfig(uri)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, conf)
+	if err != nil {
+		return nil, err
+	}
+	a.pool = pool
+	return pool, nil
+}
+
 // Don't create a database per query
 func (a *Analyzer) Analyze(ctx context.Context, n ast.Node, query string, migrations []string, ps *named.ParamSet) (*core.Analysis, error) {
 	extractSqlErr := func(e error) error {
@@ -194,37 +236,12 @@ func (a *Analyzer) Analyze(ctx context.Context, n ast.Node, query string, migrat
 		return e
 	}
 
-	if a.pool == nil {
-		var uri string
-		if a.db.Managed {
-			if a.client == nil {
-				return nil, fmt.Errorf("client is nil")
-			}
-			edb, err := a.client.CreateDatabase(ctx, &dbmanager.CreateDatabaseRequest{
-				Engine:     "postgresql",
-				Migrations: migrations,
-			})
-			if err != nil {
-				return nil, err
-			}
-			uri = edb.Uri
-		} else if debugDatabases.Value() == "managed" {
-			return nil, fmt.Errorf("database: connections disabled via SQLCDEBUG=databases=managed")
-		} else {
-			uri = a.replacer.Replace(a.db.URI)
-		}
-		conf, err := pgxpool.ParseConfig(uri)
-		if err != nil {
-			return nil, err
-		}
-		pool, err := pgxpool.NewWithConfig(ctx, conf)
-		if err != nil {
-			return nil, err
-		}
-		a.pool = pool
+	pool, err := a.getPool(ctx, migrations)
+	if err != nil {
+		return nil, err
 	}
 
-	c, err := a.pool.Acquire(ctx)
+	c, err := pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +331,8 @@ func (a *Analyzer) Analyze(ctx context.Context, n ast.Node, query string, migrat
 }
 
 func (a *Analyzer) Close(_ context.Context) error {
+	a.poolMu.Lock()
+	defer a.poolMu.Unlock()
 	if a.pool != nil {
 		a.pool.Close()
 	}
